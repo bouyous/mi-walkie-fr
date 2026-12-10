@@ -179,13 +179,16 @@ public class MainActivity extends Activity {
     private int activeTab = TAB_CUSTOM;
 
     // État du scanner radioamateur
-    private int scanSourceMode = SCAN_SRC_ALL_HAM;
+    private int scanSourceMode = SCAN_SRC_CUSTOM_HAM;
     private int scanDwellMs = 1500;
     private boolean appScanRunning = false;
     private boolean appScanPaused = false;
     private final List<ChannelItem> scanTargets = new ArrayList<>();
     private int scanCursor = 0;
+    private int consecutiveScanErrors = 0;
     private int lastStateMode = 0;
+    private LinearLayout scanLiveCard;
+    private Button btnScanStart;
 
     // BLE state
     private BluetoothAdapter btAdapter;
@@ -539,21 +542,21 @@ public class MainActivity extends Activity {
         wrap.setPadding(0, (int) (4 * d), 0, p12);
 
         // Live frequency display card
-        LinearLayout liveCard = new LinearLayout(this);
-        liveCard.setOrientation(LinearLayout.VERTICAL);
-        liveCard.setGravity(Gravity.CENTER_HORIZONTAL);
-        liveCard.setPadding(p12, (int) (14 * d), p12, (int) (14 * d));
+        scanLiveCard = new LinearLayout(this);
+        scanLiveCard.setOrientation(LinearLayout.VERTICAL);
+        scanLiveCard.setGravity(Gravity.CENTER_HORIZONTAL);
+        scanLiveCard.setPadding(p12, (int) (14 * d), p12, (int) (14 * d));
         GradientDrawable liveBg = new GradientDrawable();
         liveBg.setColor(Color.parseColor("#0F172A"));
         liveBg.setCornerRadius(12 * d);
-        liveCard.setBackground(liveBg);
+        scanLiveCard.setBackground(liveBg);
 
         TextView lbl = new TextView(this);
         lbl.setText("SCANNER RADIOAMATEUR (144–148 / 430–440 MHz)");
         lbl.setTextSize(11.5f);
         lbl.setTextColor(Color.parseColor("#94A3B8"));
         lbl.setTypeface(Typeface.DEFAULT_BOLD);
-        liveCard.addView(lbl);
+        scanLiveCard.addView(lbl);
 
         scanLiveFreqView = new TextView(this);
         scanLiveFreqView.setText("— MHz");
@@ -561,19 +564,19 @@ public class MainActivity extends Activity {
         scanLiveFreqView.setTextColor(Color.parseColor("#34D399"));
         scanLiveFreqView.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         scanLiveFreqView.setPadding(0, (int) (6 * d), 0, (int) (4 * d));
-        liveCard.addView(scanLiveFreqView);
+        scanLiveCard.addView(scanLiveFreqView);
 
         scanLiveSubView = new TextView(this);
-        scanLiveSubView.setText("À l'arrêt — choisissez un mode ci-dessous");
+        scanLiveSubView.setText("À l'arrêt — appuyez sur « Démarrer »");
         scanLiveSubView.setTextSize(13f);
         scanLiveSubView.setTextColor(Color.parseColor("#E2E8F0"));
         scanLiveSubView.setGravity(Gravity.CENTER);
-        liveCard.addView(scanLiveSubView);
+        scanLiveCard.addView(scanLiveSubView);
 
         LinearLayout.LayoutParams lclp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         lclp.bottomMargin = (int) (10 * d);
-        wrap.addView(liveCard, lclp);
+        wrap.addView(scanLiveCard, lclp);
 
         // Card 1: Scan piloté par l'app (0 écriture Flash)
         LinearLayout appCard = makeScanSectionCard(d, "1. Scan piloté Radioamateur EU (écoute canaux, 0 usure Flash)");
@@ -629,8 +632,8 @@ public class MainActivity extends Activity {
         ctrlRow.setOrientation(LinearLayout.HORIZONTAL);
         ctrlRow.setPadding(0, (int) (10 * d), 0, 0);
 
-        Button btnStartApp = makeActionBtn("Démarrer", "#059669", v -> startAppAmateurScan());
-        ctrlRow.addView(btnStartApp, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        btnScanStart = makeActionBtn("Démarrer", "#059669", v -> startAppAmateurScan());
+        ctrlRow.addView(btnScanStart, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         btnScanPause = makeActionBtn("Pause", "#D97706", v -> togglePauseAppScan());
         LinearLayout.LayoutParams lpP = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
@@ -787,9 +790,12 @@ public class MainActivity extends Activity {
         appScanRunning = true;
         appScanPaused = false;
         scanCursor = 0;
+        consecutiveScanErrors = 0;
         if (btnScanPause != null) btnScanPause.setText("Pause");
+        if (btnScanStart != null) btnScanStart.setText("En cours...");
+        if (scanLiveCard != null) ((GradientDrawable) scanLiveCard.getBackground()).setColor(Color.parseColor("#064E3B"));
         setStatus("Scan radioamateur actif (" + scanTargets.size() + " canaux)");
-        log("DÉMARRAGE SCAN APP RADIOAMATEUR (" + scanTargets.size() + " canaux, pas=" + scanDwellMs + " ms)");
+        log("DÉMARRAGE SCAN APP RADIOAMATEUR (" + scanTargets.size() + " canaux, mode=" + scanSourceMode + ", pas=" + scanDwellMs + " ms)");
         handler.post(appScanTickRunnable);
     }
 
@@ -869,11 +875,13 @@ public class MainActivity extends Activity {
         if (appScanPaused) {
             handler.removeCallbacks(appScanTickRunnable);
             if (btnScanPause != null) btnScanPause.setText("Reprendre");
+            if (scanLiveCard != null) ((GradientDrawable) scanLiveCard.getBackground()).setColor(Color.parseColor("#78350F"));
             updateScanDisplay(scanLiveFreqView.getText().toString(), "EN PAUSE — écoute fixe sur ce canal");
             setStatus("Scan radioamateur en pause");
             log("SCAN APP MIS EN PAUSE");
         } else {
             if (btnScanPause != null) btnScanPause.setText("Pause");
+            if (scanLiveCard != null) ((GradientDrawable) scanLiveCard.getBackground()).setColor(Color.parseColor("#064E3B"));
             setStatus("Scan radioamateur repris");
             log("SCAN APP REPRIS");
             handler.post(appScanTickRunnable);
@@ -883,8 +891,11 @@ public class MainActivity extends Activity {
     private void stopAllScans() {
         appScanRunning = false;
         appScanPaused = false;
+        consecutiveScanErrors = 0;
         handler.removeCallbacks(appScanTickRunnable);
         if (btnScanPause != null) btnScanPause.setText("Pause");
+        if (btnScanStart != null) btnScanStart.setText("Démarrer");
+        if (scanLiveCard != null) ((GradientDrawable) scanLiveCard.getBackground()).setColor(Color.parseColor("#0F172A"));
         updateScanDisplay(activeCh1 != null ? formatFreqMhz(activeCh1.freq) + " MHz" : "— MHz",
             "Scan arrêté" + (activeCh1 != null ? " — sur " + activeCh1.codeLabel() : ""));
         if (connectedAndAllowed) {
@@ -1710,14 +1721,14 @@ public class MainActivity extends Activity {
             if (hasFullInfo) {
                 deviceParam = parsed;
                 String modeExtra = (lastStateMode == STATEMODE_SCAN_CH || lastStateMode == STATEMODE_SCAN_FREQ)
-                    ? " • SCAN PHYSIQUE ACTIF" : "";
+                    ? " • SCAN PHYSIQUE ACTIF" : (lastStateMode == STATEMODE_DOUBLE ? " • DOUBLE VEILLE" : "");
                 String info = "Modèle : " + deviceParam.optString("mode", "DPH01")
                     + " • FW " + deviceParam.optString("versionMcu", "?")
                     + " • BLE " + deviceParam.optString("versionBle", "?")
                     + " • " + (deviceParam.optInt("lowPower", 0) == 0 ? "Batterie OK" : "Batterie faible")
                     + modeExtra;
                 deviceInfoView.setText(info);
-                log("PARAM : " + info);
+                log("PARAM : " + info + " (stateMode=" + lastStateMode + ")");
             } else {
                 int res = parsed.optInt("result", -1);
                 log("ParamUpdate ack : result=" + res);
@@ -1735,7 +1746,7 @@ public class MainActivity extends Activity {
     }
 
     private void handleStateResp(byte[] sb) {
-        int result = -1, option = -1;
+        int result = -1, option = -1, stateMode = -1;
         byte[] ch1 = null, ch2 = null;
         SealProtocol.ProtoReader r = new SealProtocol.ProtoReader(sb);
         while (r.hasMore()) {
@@ -1746,6 +1757,7 @@ public class MainActivity extends Activity {
                 int v = (int) r.readVarint();
                 if (f == 2) result = v;
                 else if (f == 3) option = v;
+                else if (f == 6) stateMode = v;
             } else if (w == 2) {
                 byte[] b = r.readBytes();
                 if (f == 4) ch1 = b;
@@ -1754,12 +1766,21 @@ public class MainActivity extends Activity {
                 r.skip(w);
             }
         }
+        if (stateMode >= 0) lastStateMode = stateMode;
         if (option == 5) { // ST_QUERY
-            if (ch1 != null && ch1.length > 0) {
-                activeCh1 = parseChannelInfo(ch1);
+            ChannelItem c1Obj = (ch1 != null && ch1.length > 0) ? parseChannelInfo(ch1) : null;
+            ChannelItem c2Obj = (ch2 != null && ch2.length > 0) ? parseChannelInfo(ch2) : null;
+            log("ST_QUERY RESP : result=" + result + " stateMode=" + stateMode
+                + " ch1=" + (c1Obj != null ? c1Obj.toJson().toString() : "null")
+                + " ch2=" + (c2Obj != null ? c2Obj.toJson().toString() : "null"));
+            if (c1Obj != null) {
+                activeCh1 = c1Obj;
                 if (activeCh1.type == 7) {
                     activeChannelView.setText("Canal actif : SCAN PHYSIQUE ACTIF sur le talkie");
                     updateScanDisplay("SCAN POSTE", "Quittez le scan physique sur le talkie pour piloter les canaux depuis l'app.");
+                } else if (activeCh1.type == 3) {
+                    activeChannelView.setText("Canal actif : RADIO FM (" + formatFreqMhz(activeCh1.freq) + " MHz)");
+                    updateScanDisplay("RADIO FM", "Quittez la Radio FM sur le talkie pour lancer le scan.");
                 } else {
                     activeChannelView.setText("Canal actif : " + activeCh1.codeLabel() + " — "
                         + formatFreqMhz(activeCh1.freq) + " MHz (" + activeCh1.name + ")");
@@ -1789,10 +1810,16 @@ public class MainActivity extends Activity {
                     return;
                 }
             }
-            if (result != 0) {
-                if (result == 3 && appScanRunning) {
-                    stopAllScans();
-                    toast("Scan refusé par le poste : quittez d'abord le mode Scan physique sur le talkie-walkie.");
+            if (result == 0) {
+                consecutiveScanErrors = 0;
+            } else {
+                if (appScanRunning && option == 4) {
+                    consecutiveScanErrors++;
+                    log("Canal refusé pendant scan (" + resName + "), erreurs consécutives=" + consecutiveScanErrors);
+                    if (consecutiveScanErrors >= 3) {
+                        stopAllScans();
+                        toast("Scan arrêté : 3 refus consécutifs (" + resName + "). Vérifiez que le scan physique du poste est éteint et utilisez « C Amateurs ».");
+                    }
                 } else {
                     toast("Refus du poste (" + resName + ") sur op=" + option);
                 }
