@@ -143,6 +143,19 @@ public final class SealProtocol {
         return cmd.toByteArray();
     }
 
+    /**
+     * Commande officielle Dolphin ParamUpdate.stateMode (transport/d.smali):
+     * 0 = SINGLE, 1 = DOUBLE, 5 = SCAN_CH, 6 = SCAN_FREQ.
+     */
+    public static byte[] encodeDolphinStateMode(int version, int stateMode) {
+        ByteArrayOutputStream pu = new ByteArrayOutputStream();
+        writeIntField(pu, 1, version);
+        writeIntField(pu, 10, stateMode); // ParamUpdate.stateMode = field 10
+        ByteArrayOutputStream cmd = new ByteArrayOutputStream();
+        writeBytesField(cmd, 6, pu.toByteArray()); // Command.paramUpdate = field 6
+        return cmd.toByteArray();
+    }
+
     public static byte[] encodeDolphinStateQuery(int version) {
         ByteArrayOutputStream su = new ByteArrayOutputStream();
         writeIntField(su, 1, version); // version

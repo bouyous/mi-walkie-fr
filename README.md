@@ -9,6 +9,10 @@ Application Android **en français et 100 % hors ligne** pour piloter et program
   - **Perso (`C1–C20`)** : lecture, ajout, modification, suppression, sélection active ;
   - **Relais (`R1–R20`)** : affichage RX / TX et sous-tons CTCSS/DCS, sélection active ;
   - **Amateurs usine (`A1–A20`)** et **Publics usine (`P1–P20`)** : lecture et sélection active en un clic.
+- **Scanner Radioamateur intégré (onglet `Scan`, 0 usure Flash)** :
+  - Balayage des canaux **Amateurs `A1–A20` (430–440 MHz)**, des canaux **Perso `C` radioamateurs (VHF 144–148 MHz + UHF 430–440 MHz)** ou des deux combinés ;
+  - Vitesse réglable (`0,8 s`, `1,5 s`, `3 s`), contrôles **Démarrer / Pause / Reprendre / ◀ Précédent / Suivant ▶ / Arrêter**, affichage grand format de la fréquence en cours ;
+  - Raccourci **20 fréquences Radioamateur EU (`C1–C20`)** (10 VHF 2 m + 10 UHF 70 cm IARU Région 1) et bascule **Veille simple / Double veille** (`STATEMODE`).
 - **Raccourcis européens intégrés (avec confirmation avant écriture)** :
   - **Canal 7/7 (`R1` — `PMR 7/7`)** : `446,08125 MHz` (repli auto `446,0825 MHz` si requis) avec **CTCSS 7 (`85,4 Hz`) en RX et TX** ;
   - **Profil Radioamateur EU (IARU Région 1)** : 12 canaux UHF 70 cm (`430–440 MHz`) et VHF 2 m (`144–146 MHz`) ;

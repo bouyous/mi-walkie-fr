@@ -79,11 +79,22 @@ public class MainActivity extends Activity {
     private static final int TYPE_USERDEFINE = 2; // C1..C20 (Personnalisés)
     private static final int TYPE_RELAY      = 8; // R1..R20 (Relais)
 
-    private static final int TAB_CUSTOM = 0;
-    private static final int TAB_RELAY  = 1;
+    private static final int TAB_CUSTOM  = 0;
+    private static final int TAB_RELAY   = 1;
     private static final int TAB_AMATEUR = 2;
-    private static final int TAB_PUBLIC = 3;
-    private static final int TAB_LOG    = 4;
+    private static final int TAB_SCAN    = 3;
+    private static final int TAB_PUBLIC  = 4;
+    private static final int TAB_LOG     = 5;
+
+    // Modes de scan radioamateur
+    private static final int SCAN_SRC_AMATEUR_A = 0; // A1..A20 (430-440 MHz)
+    private static final int SCAN_SRC_CUSTOM_HAM = 1; // Canaux C dans 144-148 ou 430-440 MHz
+    private static final int SCAN_SRC_ALL_HAM = 2; // A + C amateurs
+
+    private static final int STATEMODE_SINGLE    = 0;
+    private static final int STATEMODE_DOUBLE    = 1;
+    private static final int STATEMODE_SCAN_CH   = 5;
+    private static final int STATEMODE_SCAN_FREQ = 6;
 
     private static final class ChannelItem {
         int type;
@@ -154,12 +165,27 @@ public class MainActivity extends Activity {
     private TextView activeChannelView;
     private Button btnConnect;
     private Button btnBackup;
-    private final Button[] tabButtons = new Button[5];
+    private final Button[] tabButtons = new Button[6];
     private LinearLayout contentList;
     private ScrollView listScroll;
+    private ScrollView scanScroll;
+    private TextView scanLiveFreqView;
+    private TextView scanLiveSubView;
+    private Button btnScanPause;
+    private final Button[] scanSrcButtons = new Button[3];
+    private final Button[] scanSpeedButtons = new Button[3];
     private ScrollView logScroll;
     private TextView logView;
     private int activeTab = TAB_CUSTOM;
+
+    // État du scanner radioamateur
+    private int scanSourceMode = SCAN_SRC_ALL_HAM;
+    private int scanDwellMs = 1500;
+    private boolean appScanRunning = false;
+    private boolean appScanPaused = false;
+    private final List<ChannelItem> scanTargets = new ArrayList<>();
+    private int scanCursor = 0;
+    private int lastStateMode = 0;
 
     // BLE state
     private BluetoothAdapter btAdapter;
@@ -202,6 +228,37 @@ public class MainActivity extends Activity {
     private int readBankIdx = 0;
     private int readSlotCursor = 0;
     private boolean saveAfterRead = false;
+
+    private final Runnable appScanTickRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!appScanRunning || appScanPaused || !connectedAndAllowed || scanTargets.isEmpty()) return;
+            tuneScanIndex(scanCursor, true);
+            scanCursor = (scanCursor + 1) % scanTargets.size();
+        }
+    };
+
+    private void tuneScanIndex(int idx, boolean scheduleNext) {
+        if (scanTargets.isEmpty()) return;
+        int safeIdx = ((idx % scanTargets.size()) + scanTargets.size()) % scanTargets.size();
+        ChannelItem ch = scanTargets.get(safeIdx);
+        String band = (ch.freq < 200_000_000) ? "VHF 2m" : "UHF 70cm";
+        updateScanDisplay(formatFreqMhz(ch.freq) + " MHz",
+            band + " • " + ch.codeLabel() + " (" + ch.name + ") — " + (safeIdx + 1) + "/" + scanTargets.size());
+        enqueueCmd(
+            SealProtocol.encodeDolphinSelectChannel(dolphinProtoVer, ch.type, ch.no),
+            "Scan -> " + ch.codeLabel() + " (" + formatFreqMhz(ch.freq) + " MHz)",
+            () -> {
+                activeCh1 = ch;
+                handler.post(() -> activeChannelView.setText("Canal actif : " + ch.codeLabel() + " — "
+                    + formatFreqMhz(ch.freq) + " MHz (" + ch.name + ")"));
+                if (scheduleNext && appScanRunning && !appScanPaused) {
+                    handler.removeCallbacks(appScanTickRunnable);
+                    handler.postDelayed(appScanTickRunnable, scanDwellMs);
+                }
+            }
+        );
+    }
 
     private final Runnable cmdTimeoutRunnable = () -> {
         if (cmdInFlight) {
@@ -423,13 +480,13 @@ public class MainActivity extends Activity {
         LinearLayout tabsRow = new LinearLayout(this);
         tabsRow.setOrientation(LinearLayout.HORIZONTAL);
         tabsRow.setPadding(0, 0, 0, (int) (6 * d));
-        String[] labels = new String[] { "Perso C", "Relais R", "Amat. A", "Pub. P", "Journal" };
+        String[] labels = new String[] { "Perso C", "Relais R", "Amat. A", "Scan", "Pub. P", "Log" };
         for (int i = 0; i < labels.length; i++) {
             final int idx = i;
             Button tb = new Button(this);
             tb.setText(labels[i]);
             tb.setAllCaps(false);
-            tb.setTextSize(12f);
+            tb.setTextSize(11.5f);
             tb.setPadding(2, (int) (6 * d), 2, (int) (6 * d));
             tb.setMinimumWidth(0);
             tb.setMinWidth(0);
@@ -439,17 +496,21 @@ public class MainActivity extends Activity {
             });
             tabButtons[i] = tb;
             LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-            if (i > 0) tlp.leftMargin = (int) (4 * d);
+            if (i > 0) tlp.leftMargin = (int) (3 * d);
             tabsRow.addView(tb, tlp);
         }
         root.addView(tabsRow);
 
-        // Content container (list scroll + log scroll)
+        // Content container (list scroll + scan scroll + log scroll)
         listScroll = new ScrollView(this);
         contentList = new LinearLayout(this);
         contentList.setOrientation(LinearLayout.VERTICAL);
         listScroll.addView(contentList);
         root.addView(listScroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        scanScroll = buildScanPanel(d);
+        scanScroll.setVisibility(View.GONE);
+        root.addView(scanScroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         logScroll = new ScrollView(this);
         logScroll.setBackgroundColor(Color.parseColor("#0F172A"));
@@ -466,6 +527,369 @@ public class MainActivity extends Activity {
         setContentView(root);
         root.requestApplyInsets();
         refreshTabsAndList();
+    }
+
+    private ScrollView buildScanPanel(float d) {
+        int p12 = (int) (12 * d);
+        int p8 = (int) (8 * d);
+
+        ScrollView sv = new ScrollView(this);
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(0, (int) (4 * d), 0, p12);
+
+        // Live frequency display card
+        LinearLayout liveCard = new LinearLayout(this);
+        liveCard.setOrientation(LinearLayout.VERTICAL);
+        liveCard.setGravity(Gravity.CENTER_HORIZONTAL);
+        liveCard.setPadding(p12, (int) (14 * d), p12, (int) (14 * d));
+        GradientDrawable liveBg = new GradientDrawable();
+        liveBg.setColor(Color.parseColor("#0F172A"));
+        liveBg.setCornerRadius(12 * d);
+        liveCard.setBackground(liveBg);
+
+        TextView lbl = new TextView(this);
+        lbl.setText("SCANNER RADIOAMATEUR (144–148 / 430–440 MHz)");
+        lbl.setTextSize(11.5f);
+        lbl.setTextColor(Color.parseColor("#94A3B8"));
+        lbl.setTypeface(Typeface.DEFAULT_BOLD);
+        liveCard.addView(lbl);
+
+        scanLiveFreqView = new TextView(this);
+        scanLiveFreqView.setText("— MHz");
+        scanLiveFreqView.setTextSize(28f);
+        scanLiveFreqView.setTextColor(Color.parseColor("#34D399"));
+        scanLiveFreqView.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        scanLiveFreqView.setPadding(0, (int) (6 * d), 0, (int) (4 * d));
+        liveCard.addView(scanLiveFreqView);
+
+        scanLiveSubView = new TextView(this);
+        scanLiveSubView.setText("À l'arrêt — choisissez un mode ci-dessous");
+        scanLiveSubView.setTextSize(13f);
+        scanLiveSubView.setTextColor(Color.parseColor("#E2E8F0"));
+        scanLiveSubView.setGravity(Gravity.CENTER);
+        liveCard.addView(scanLiveSubView);
+
+        LinearLayout.LayoutParams lclp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lclp.bottomMargin = (int) (10 * d);
+        wrap.addView(liveCard, lclp);
+
+        // Card 1: Scan piloté par l'app (0 écriture Flash)
+        LinearLayout appCard = makeScanSectionCard(d, "1. Scan piloté Radioamateur EU (écoute canaux, 0 usure Flash)");
+
+        TextView tvSrc = new TextView(this);
+        tvSrc.setText("Banque à scanner :");
+        tvSrc.setTextSize(12.5f);
+        tvSrc.setTextColor(Color.parseColor("#334155"));
+        tvSrc.setPadding(0, (int) (4 * d), 0, (int) (4 * d));
+        appCard.addView(tvSrc);
+
+        LinearLayout srcRow = new LinearLayout(this);
+        srcRow.setOrientation(LinearLayout.HORIZONTAL);
+        String[] srcLabels = new String[] { "A1–A20 (UHF)", "C Amateurs", "Tous (A+C)" };
+        for (int i = 0; i < 3; i++) {
+            final int mode = i;
+            Button b = makeSmallBtn(srcLabels[i], "#CBD5E1", v -> {
+                scanSourceMode = mode;
+                refreshScanOptionStyles();
+            });
+            scanSrcButtons[i] = b;
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = (int) (6 * d);
+            srcRow.addView(b, lp);
+        }
+        appCard.addView(srcRow);
+
+        TextView tvSpd = new TextView(this);
+        tvSpd.setText("Temps d'écoute par canal :");
+        tvSpd.setTextSize(12.5f);
+        tvSpd.setTextColor(Color.parseColor("#334155"));
+        tvSpd.setPadding(0, p8, 0, (int) (4 * d));
+        appCard.addView(tvSpd);
+
+        LinearLayout spdRow = new LinearLayout(this);
+        spdRow.setOrientation(LinearLayout.HORIZONTAL);
+        final int[] dwells = new int[] { 800, 1500, 3000 };
+        String[] spdLabels = new String[] { "Rapide (0,8 s)", "Normal (1,5 s)", "Lent (3 s)" };
+        for (int i = 0; i < 3; i++) {
+            final int ms = dwells[i];
+            Button b = makeSmallBtn(spdLabels[i], "#CBD5E1", v -> {
+                scanDwellMs = ms;
+                refreshScanOptionStyles();
+            });
+            scanSpeedButtons[i] = b;
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = (int) (6 * d);
+            spdRow.addView(b, lp);
+        }
+        appCard.addView(spdRow);
+
+        LinearLayout ctrlRow = new LinearLayout(this);
+        ctrlRow.setOrientation(LinearLayout.HORIZONTAL);
+        ctrlRow.setPadding(0, (int) (10 * d), 0, 0);
+
+        Button btnStartApp = makeActionBtn("Démarrer", "#059669", v -> startAppAmateurScan());
+        ctrlRow.addView(btnStartApp, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        btnScanPause = makeActionBtn("Pause", "#D97706", v -> togglePauseAppScan());
+        LinearLayout.LayoutParams lpP = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lpP.leftMargin = (int) (6 * d);
+        ctrlRow.addView(btnScanPause, lpP);
+
+        Button btnStopApp = makeActionBtn("Arrêter", "#DC2626", v -> stopAllScans());
+        LinearLayout.LayoutParams lpS = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lpS.leftMargin = (int) (6 * d);
+        ctrlRow.addView(btnStopApp, lpS);
+        appCard.addView(ctrlRow);
+
+        // Pas à pas manuel (Précédent / Suivant)
+        LinearLayout stepRow = new LinearLayout(this);
+        stepRow.setOrientation(LinearLayout.HORIZONTAL);
+        stepRow.setPadding(0, (int) (6 * d), 0, 0);
+
+        Button btnPrev = makeActionBtn("◀ Précédent", "#475569", v -> stepManualScan(-1));
+        stepRow.addView(btnPrev, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button btnNext = makeActionBtn("Suivant ▶", "#475569", v -> stepManualScan(1));
+        LinearLayout.LayoutParams lpN = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lpN.leftMargin = (int) (6 * d);
+        stepRow.addView(btnNext, lpN);
+        appCard.addView(stepRow);
+
+        wrap.addView(appCard);
+
+        // Card 2: Préparation banque scan Radioamateur EU + Double veille officielle
+        LinearLayout prepCard = makeScanSectionCard(d, "2. Fréquences Radioamateur EU & Double veille");
+
+        TextView prepHint = new TextView(this);
+        prepHint.setText("Le scan piloté utilise uniquement la sélection en RAM (0 écriture Flash). Si le talkie est en scan physique interne, quittez-le d'abord sur le poste.");
+        prepHint.setTextSize(12f);
+        prepHint.setTextColor(Color.parseColor("#475569"));
+        prepHint.setPadding(0, (int) (2 * d), 0, p8);
+        prepCard.addView(prepHint);
+
+        Button btnLoad20 = makeActionBtn("Programmer 20 fréq. Radioamateur EU (VHF 2m + UHF 70cm)", "#0F766E", v -> showEuAmateur20Dialog());
+        prepCard.addView(btnLoad20, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout watchRow = new LinearLayout(this);
+        watchRow.setOrientation(LinearLayout.HORIZONTAL);
+        watchRow.setPadding(0, (int) (8 * d), 0, 0);
+
+        Button btnSingle = makeActionBtn("Veille simple", "#334155", v -> setWatchMode(STATEMODE_SINGLE, "Veille simple"));
+        watchRow.addView(btnSingle, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button btnDouble = makeActionBtn("Double veille", "#1D4ED8", v -> setWatchMode(STATEMODE_DOUBLE, "Double veille"));
+        LinearLayout.LayoutParams lpDb = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lpDb.leftMargin = (int) (6 * d);
+        watchRow.addView(btnDouble, lpDb);
+        prepCard.addView(watchRow);
+
+        wrap.addView(prepCard);
+
+        sv.addView(wrap);
+        refreshScanOptionStyles();
+        return sv;
+    }
+
+    private LinearLayout makeScanSectionCard(float d, String headerText) {
+        int p12 = (int) (12 * d);
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(p12, p12, p12, p12);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.WHITE);
+        bg.setStroke((int) (1 * d), Color.parseColor("#CBD5E1"));
+        bg.setCornerRadius(10 * d);
+        card.setBackground(bg);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = (int) (10 * d);
+        card.setLayoutParams(lp);
+
+        TextView t = new TextView(this);
+        t.setText(headerText);
+        t.setTextSize(14f);
+        t.setTextColor(Color.parseColor("#0F172A"));
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setPadding(0, 0, 0, (int) (4 * d));
+        card.addView(t);
+        return card;
+    }
+
+    private void refreshScanOptionStyles() {
+        for (int i = 0; i < 3; i++) {
+            if (scanSrcButtons[i] != null) {
+                boolean sel = (i == scanSourceMode);
+                ((GradientDrawable) scanSrcButtons[i].getBackground()).setColor(
+                    Color.parseColor(sel ? "#1E3A8A" : "#E2E8F0"));
+                scanSrcButtons[i].setTextColor(sel ? Color.WHITE : Color.parseColor("#1E293B"));
+            }
+        }
+        int[] dwells = new int[] { 800, 1500, 3000 };
+        for (int i = 0; i < 3; i++) {
+            if (scanSpeedButtons[i] != null) {
+                boolean sel = (dwells[i] == scanDwellMs);
+                ((GradientDrawable) scanSpeedButtons[i].getBackground()).setColor(
+                    Color.parseColor(sel ? "#0F766E" : "#E2E8F0"));
+                scanSpeedButtons[i].setTextColor(sel ? Color.WHITE : Color.parseColor("#1E293B"));
+            }
+        }
+    }
+
+    private void updateScanDisplay(String freqText, String subText) {
+        handler.post(() -> {
+            if (scanLiveFreqView != null) scanLiveFreqView.setText(freqText);
+            if (scanLiveSubView != null) scanLiveSubView.setText(subText);
+        });
+    }
+
+    private static boolean isAmateurFreq(int hz) {
+        return (hz >= 144_000_000 && hz <= 148_000_000) || (hz >= 430_000_000 && hz <= 440_000_000);
+    }
+
+    private void buildScanTargets() {
+        scanTargets.clear();
+        for (ChannelItem c : allChannels) {
+            if (scanSourceMode == SCAN_SRC_AMATEUR_A && c.type == TYPE_PRESET) {
+                scanTargets.add(c);
+            } else if (scanSourceMode == SCAN_SRC_CUSTOM_HAM && c.type == TYPE_USERDEFINE && isAmateurFreq(c.freq)) {
+                scanTargets.add(c);
+            } else if (scanSourceMode == SCAN_SRC_ALL_HAM) {
+                if (c.type == TYPE_PRESET || (c.type == TYPE_USERDEFINE && isAmateurFreq(c.freq))) {
+                    scanTargets.add(c);
+                }
+            }
+        }
+        Collections.sort(scanTargets, (a, b) -> {
+            if (a.type != b.type) return Integer.compare(b.type, a.type); // C amateurs d'abord, puis A1..A20
+            return Integer.compare(a.no, b.no);
+        });
+    }
+
+    private void startAppAmateurScan() {
+        if (!connectedAndAllowed) {
+            toast("Connectez d'abord le talkie-walkie.");
+            return;
+        }
+        if (lastStateMode == STATEMODE_SCAN_CH || lastStateMode == STATEMODE_SCAN_FREQ || (activeCh1 != null && activeCh1.type == 7)) {
+            toast("Quittez d'abord le mode Scan physique sur le talkie-walkie (bouton retour/PTT), puis relancez.");
+        }
+        stopAllScans();
+        buildScanTargets();
+
+        if (scanTargets.isEmpty()) {
+            toast("Aucun canal radioamateur dans cette sélection. Utilisez « Programmer 20 fréq. Radioamateur EU » ou choisissez A1–A20.");
+            return;
+        }
+        appScanRunning = true;
+        appScanPaused = false;
+        scanCursor = 0;
+        if (btnScanPause != null) btnScanPause.setText("Pause");
+        setStatus("Scan radioamateur actif (" + scanTargets.size() + " canaux)");
+        log("DÉMARRAGE SCAN APP RADIOAMATEUR (" + scanTargets.size() + " canaux, pas=" + scanDwellMs + " ms)");
+        handler.post(appScanTickRunnable);
+    }
+
+    private void stepManualScan(int delta) {
+        if (!connectedAndAllowed) {
+            toast("Connectez d'abord le talkie-walkie.");
+            return;
+        }
+        if (scanTargets.isEmpty()) {
+            buildScanTargets();
+        }
+        if (scanTargets.isEmpty()) {
+            toast("Aucun canal radioamateur disponible.");
+            return;
+        }
+        if (appScanRunning && !appScanPaused) {
+            togglePauseAppScan();
+        }
+        scanCursor = ((scanCursor - 1 + delta) % scanTargets.size() + scanTargets.size()) % scanTargets.size();
+        tuneScanIndex(scanCursor, false);
+        scanCursor = (scanCursor + 1) % scanTargets.size();
+    }
+
+    private void setWatchMode(int mode, String label) {
+        if (!connectedAndAllowed) {
+            toast("Connectez d'abord le talkie-walkie.");
+            return;
+        }
+        enqueueCmd(SealProtocol.encodeDolphinStateMode(dolphinProtoVer, mode), label, () -> {
+            setStatus(label + " activée");
+        });
+    }
+
+    private void showEuAmateur20Dialog() {
+        if (!connectedAndAllowed) {
+            toast("Connectez d'abord le talkie-walkie.");
+            return;
+        }
+        final Object[][] preset = new Object[][] {
+            // 10 fréquences VHF 2 m IARU Région 1 (144-146 MHz)
+            { 0,  145500000, "VHF Appel FM"  },
+            { 1,  145450000, "VHF S18"       },
+            { 2,  145475000, "VHF S19"       },
+            { 3,  145525000, "VHF S21"       },
+            { 4,  145550000, "VHF S22"       },
+            { 5,  145575000, "VHF S23"       },
+            { 6,  145600000, "VHF R0 Out"    },
+            { 7,  145650000, "VHF R2 Out"    },
+            { 8,  145700000, "VHF R4 Out"    },
+            { 9,  145750000, "VHF R6 Out"    },
+            // 10 fréquences UHF 70 cm IARU Région 1 (430-440 MHz)
+            { 10, 433500000, "UHF Appel FM"  },
+            { 11, 433450000, "UHF Simplex 1" },
+            { 12, 433475000, "UHF Simplex 2" },
+            { 13, 433525000, "UHF Simplex 3" },
+            { 14, 433550000, "UHF Simplex 4" },
+            { 15, 433575000, "UHF Simplex 5" },
+            { 16, 430050000, "UHF RU004"     },
+            { 17, 430250000, "UHF RU020"     },
+            { 18, 433000000, "UHF 433.000"   },
+            { 19, 439500000, "UHF Relais Out"}
+        };
+        new AlertDialog.Builder(this)
+            .setTitle("Programmer 20 fréq. Radioamateur EU ?")
+            .setMessage("Écrit 20 fréquences FM radioamateurs européennes dans C1–C20 :\n"
+                + "• C1–C10 : VHF 2 m (145,450 → 145,750 MHz, appel 145,500)\n"
+                + "• C11–C20 : UHF 70 cm (430,050 → 439,500 MHz, appel 433,500)\n\n"
+                + "Vous pourrez ensuite les scanner en boucle sans écriture Flash. Écoute libre, émission réservée aux radioamateurs licenciés.")
+            .setNegativeButton("Annuler", null)
+            .setPositiveButton("Écrire C1–C20", (d, w) -> applyCustomBatch(preset, "Radioamateur 20 EU"))
+            .show();
+    }
+
+    private void togglePauseAppScan() {
+        if (!appScanRunning) return;
+        appScanPaused = !appScanPaused;
+        if (appScanPaused) {
+            handler.removeCallbacks(appScanTickRunnable);
+            if (btnScanPause != null) btnScanPause.setText("Reprendre");
+            updateScanDisplay(scanLiveFreqView.getText().toString(), "EN PAUSE — écoute fixe sur ce canal");
+            setStatus("Scan radioamateur en pause");
+            log("SCAN APP MIS EN PAUSE");
+        } else {
+            if (btnScanPause != null) btnScanPause.setText("Pause");
+            setStatus("Scan radioamateur repris");
+            log("SCAN APP REPRIS");
+            handler.post(appScanTickRunnable);
+        }
+    }
+
+    private void stopAllScans() {
+        appScanRunning = false;
+        appScanPaused = false;
+        handler.removeCallbacks(appScanTickRunnable);
+        if (btnScanPause != null) btnScanPause.setText("Pause");
+        updateScanDisplay(activeCh1 != null ? formatFreqMhz(activeCh1.freq) + " MHz" : "— MHz",
+            "Scan arrêté" + (activeCh1 != null ? " — sur " + activeCh1.codeLabel() : ""));
+        if (connectedAndAllowed) {
+            setStatus("Connecté • Scan arrêté");
+        }
     }
 
     private Button makeActionBtn(String text, String hexColor, View.OnClickListener listener) {
@@ -503,10 +927,19 @@ public class MainActivity extends Activity {
 
         if (activeTab == TAB_LOG) {
             listScroll.setVisibility(View.GONE);
+            scanScroll.setVisibility(View.GONE);
             logScroll.setVisibility(View.VISIBLE);
             return;
         }
+        if (activeTab == TAB_SCAN) {
+            listScroll.setVisibility(View.GONE);
+            logScroll.setVisibility(View.GONE);
+            scanScroll.setVisibility(View.VISIBLE);
+            refreshScanOptionStyles();
+            return;
+        }
         listScroll.setVisibility(View.VISIBLE);
+        scanScroll.setVisibility(View.GONE);
         logScroll.setVisibility(View.GONE);
 
         int filterType = TYPE_USERDEFINE;
@@ -980,6 +1413,9 @@ public class MainActivity extends Activity {
     private void disconnect() {
         handler.removeCallbacks(cmdTimeoutRunnable);
         handler.removeCallbacks(handshakeTimeoutRunnable);
+        handler.removeCallbacks(appScanTickRunnable);
+        appScanRunning = false;
+        appScanPaused = false;
         stopScan();
         cmdQueue.clear();
         cmdInFlight = false;
@@ -1240,9 +1676,10 @@ public class MainActivity extends Activity {
 
     private void handleParamResp(byte[] pb) {
         try {
-            deviceParam = new JSONObject();
-            deviceParam.put("protocol", "dolphin");
-            deviceParam.put("rawHex", SealProtocol.toHex(pb));
+            JSONObject parsed = new JSONObject();
+            parsed.put("protocol", "dolphin");
+            parsed.put("rawHex", SealProtocol.toHex(pb));
+            boolean hasFullInfo = false;
             SealProtocol.ProtoReader r = new SealProtocol.ProtoReader(pb);
             while (r.hasMore()) {
                 long tag = r.readVarint();
@@ -1250,30 +1687,44 @@ public class MainActivity extends Activity {
                 int w = (int) (tag & 7);
                 if (w == 0) {
                     long v = r.readVarint();
-                    if (f == 1) deviceParam.put("version", v);
-                    else if (f == 4) deviceParam.put("deviceId", v);
-                    else if (f == 5) deviceParam.put("userId", v);
-                    else if (f == 8) deviceParam.put("versionBle", fmtVer(v));
-                    else if (f == 9) deviceParam.put("versionMcu", fmtVer(v));
-                    else if (f == 14) deviceParam.put("versionHw", fmtVer(v));
-                    else if (f == 15) deviceParam.put("lowPower", v);
-                    else if (f == 17) deviceParam.put("activateChannel", v);
-                    else if (f == 18) deviceParam.put("language", v);
+                    if (f == 1) parsed.put("version", v);
+                    else if (f == 2) parsed.put("result", v);
+                    else if (f == 4) parsed.put("deviceId", v);
+                    else if (f == 5) parsed.put("userId", v);
+                    else if (f == 8) { parsed.put("versionBle", fmtVer(v)); hasFullInfo = true; }
+                    else if (f == 9) { parsed.put("versionMcu", fmtVer(v)); hasFullInfo = true; }
+                    else if (f == 10) { parsed.put("stateMode", v); lastStateMode = (int) v; }
+                    else if (f == 14) parsed.put("versionHw", fmtVer(v));
+                    else if (f == 15) parsed.put("lowPower", v);
+                    else if (f == 17) parsed.put("activateChannel", v);
+                    else if (f == 18) parsed.put("language", v);
                 } else if (w == 2) {
                     byte[] b = r.readBytes();
-                    if (f == 3) deviceParam.put("mode", new String(b, StandardCharsets.UTF_8));
-                    else if (f == 6) deviceParam.put("userName", SealProtocol.decodeGb2312(b));
-                    else if (f == 11) deviceParam.put("devNameUTF8", new String(b, StandardCharsets.UTF_8));
+                    if (f == 3) { parsed.put("mode", new String(b, StandardCharsets.UTF_8)); hasFullInfo = true; }
+                    else if (f == 6) parsed.put("userName", SealProtocol.decodeGb2312(b));
+                    else if (f == 11) parsed.put("devNameUTF8", new String(b, StandardCharsets.UTF_8));
                 } else {
                     r.skip(w);
                 }
             }
-            String info = "Modèle : " + deviceParam.optString("mode", "DPH01")
-                + " • FW " + deviceParam.optString("versionMcu", "?")
-                + " • BLE " + deviceParam.optString("versionBle", "?")
-                + " • " + (deviceParam.optInt("lowPower", 0) == 0 ? "Batterie OK" : "Batterie faible");
-            deviceInfoView.setText(info);
-            log("PARAM : " + info);
+            if (hasFullInfo) {
+                deviceParam = parsed;
+                String modeExtra = (lastStateMode == STATEMODE_SCAN_CH || lastStateMode == STATEMODE_SCAN_FREQ)
+                    ? " • SCAN PHYSIQUE ACTIF" : "";
+                String info = "Modèle : " + deviceParam.optString("mode", "DPH01")
+                    + " • FW " + deviceParam.optString("versionMcu", "?")
+                    + " • BLE " + deviceParam.optString("versionBle", "?")
+                    + " • " + (deviceParam.optInt("lowPower", 0) == 0 ? "Batterie OK" : "Batterie faible")
+                    + modeExtra;
+                deviceInfoView.setText(info);
+                log("PARAM : " + info);
+            } else {
+                int res = parsed.optInt("result", -1);
+                log("ParamUpdate ack : result=" + res);
+                if (res == 3) {
+                    toast("Action refusée par le poste (quittez le mode Scan physique sur le talkie si actif).");
+                }
+            }
         } catch (Exception e) {
             log("Erreur ParamResp: " + e);
         }
@@ -1306,8 +1757,13 @@ public class MainActivity extends Activity {
         if (option == 5) { // ST_QUERY
             if (ch1 != null && ch1.length > 0) {
                 activeCh1 = parseChannelInfo(ch1);
-                activeChannelView.setText("Canal actif : " + activeCh1.codeLabel() + " — "
-                    + formatFreqMhz(activeCh1.freq) + " MHz (" + activeCh1.name + ")");
+                if (activeCh1.type == 7) {
+                    activeChannelView.setText("Canal actif : SCAN PHYSIQUE ACTIF sur le talkie");
+                    updateScanDisplay("SCAN POSTE", "Quittez le scan physique sur le talkie pour piloter les canaux depuis l'app.");
+                } else {
+                    activeChannelView.setText("Canal actif : " + activeCh1.codeLabel() + " — "
+                        + formatFreqMhz(activeCh1.freq) + " MHz (" + activeCh1.name + ")");
+                }
                 refreshTabsAndList();
             }
         } else if (option == 3) { // CH_QUERY
@@ -1334,7 +1790,12 @@ public class MainActivity extends Activity {
                 }
             }
             if (result != 0) {
-                toast("Refus du poste (" + resName + ") sur op=" + option);
+                if (result == 3 && appScanRunning) {
+                    stopAllScans();
+                    toast("Scan refusé par le poste : quittez d'abord le mode Scan physique sur le talkie-walkie.");
+                } else {
+                    toast("Refus du poste (" + resName + ") sur op=" + option);
+                }
             }
         }
     }
